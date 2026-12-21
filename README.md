@@ -202,6 +202,14 @@ When started, Mux-Sub asks a series of setup questions:
 5. **Remove start delay from raws if present? (Y/n):**
    Enables automated probing and correction for start timestamp offsets.
 
+6. **Create subtitle tracks with and without TN notes? (y/N)**
+   This prompt appears when the batch includes matched ASS or SSA subtitles. Choose `y` and enter the dialogue style used for translator's notes, or press Enter to use `TN`. The style applies to the whole batch and matches case-insensitively.
+
+   - **Subtitles by @Shridhuu (with TN)** is the default track and includes all dialogue.
+   - **Subtitles by @Shridhuu (without TN)** omits dialogue lines assigned to the chosen style. A mention of the style name in ordinary dialogue stays visible.
+
+   The plan shows which files will get two tracks. Other formats and episodes without matching TN lines keep one track.
+
 ### Execution Plan (Phase 1 & Phase 2)
 
 Before executing any FFmpeg command, Mux-Sub displays a full execution plan:

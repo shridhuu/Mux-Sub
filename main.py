@@ -50,6 +50,35 @@ def extract_quality_tag(stem):
     return tags[-1] if tags else None
 
 
+def subtitles_without_tn(path, tn_style):
+    """Return an FFmpeg-ready ASS/SSA script, or None if no dialogue matched."""
+    data = path.read_bytes()
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    lines = data.decode(encoding).splitlines(keepends=True)
+    target = tn_style.casefold()
+    in_events = False
+    style_index = 3  # Standard ASS and SSA event order when Format is omitted.
+    kept = []
+    removed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_events = stripped.casefold() == "[events]"
+            style_index = 3
+        elif in_events:
+            key, _, value = stripped.partition(":")
+            if key.casefold() == "format":
+                fields = [field.strip().casefold() for field in value.split(",")]
+                style_index = fields.index("style")
+            elif key.casefold() == "dialogue":
+                fields = value.split(",", style_index + 1)
+                if len(fields) > style_index and fields[style_index].strip().casefold() == target:
+                    removed = True
+                    continue
+        kept.append(line)
+    return "".join(kept).encode("utf-8") if removed else None
+
+
 def get_ass_fonts(sub_path):
     """Collect font names referenced by an .ass/.ssa file: both the
     Fontname column in [V4+ Styles] and any inline \\fn override tags."""
@@ -499,12 +528,19 @@ for font in fonts:
 
 print(f"Matched {len(paired)} item(s)")
 
+tn_style = None
+if any(sub.suffix.lower() in {".ass", ".ssa"} for _, sub, _ in paired):
+    if input("Create subtitle tracks with and without TN notes? (y/N): ").strip().lower().startswith("y"):
+        tn_style = input("TN dialogue style name (default: TN): ").strip() or "TN"
+
 # --- Phase 1: build the plan (names, font checks) without touching ffmpeg ---
 available_font_names = {f.stem.lower() for f in fonts}
 used_output_names = set()
 font_warnings = {}
 delay_skips = {}
 jobs = []
+filtered_subtitles = {}
+tn_status = {}
 
 for video, subtitle, ep in paired:
     if output_template:
@@ -543,6 +579,20 @@ for video, subtitle, ep in paired:
         if missing:
             font_warnings[subtitle.name] = missing
 
+    if tn_style and subtitle not in tn_status:
+        if subtitle.suffix.lower() not in {".ass", ".ssa"}:
+            tn_status[subtitle] = "One track (TN style filtering requires ASS or SSA)."
+        else:
+            try:
+                filtered = subtitles_without_tn(subtitle, tn_style)
+                if filtered is None:
+                    tn_status[subtitle] = f"One track (no dialogue uses style '{tn_style}')."
+                else:
+                    filtered_subtitles[subtitle] = filtered
+                    tn_status[subtitle] = f"Two tracks: with TN (default), without style '{tn_style}'."
+            except (OSError, ValueError) as error:
+                tn_status[subtitle] = f"One track (could not read TN dialogue styles: {error})."
+
     shifts = []
     if fix_delay:
         shifts, skip_reason = plan_delay_fix(video)
@@ -554,6 +604,8 @@ for video, subtitle, ep in paired:
 print("\nPlanned:")
 for video, subtitle, ep, out_name, shifts in jobs:
     print(f"  [EP{ep:02d}] {video.name} + {subtitle.name} -> {out_name}")
+    if tn_style:
+        print(f"         {tn_status[subtitle]}")
     if shifts:
         print(f"         start delay found: {describe_shifts(shifts)} -> will be shifted to 0")
 
@@ -606,6 +658,13 @@ for video, subtitle, ep, out_name, shifts in jobs:
 
     if chapter_file is not None:
         cmd += ["-i", str(chapter_file)]
+
+    filtered = filtered_subtitles.get(subtitle)
+    subtitle_title = credit
+    if filtered is not None:
+        # Append the extra input after chapters so their input index stays 2.
+        cmd += ["-f", "ass", "-i", "pipe:0"]
+        subtitle_title = f"Subtitles by {MUX_TAG} (with TN)"
 
     audio_streams = get_audio_streams(mux_input)
 
@@ -669,6 +728,8 @@ for video, subtitle, ep, out_name, shifts in jobs:
         "-map", "1:0",
         "-map_metadata", "0",
     ]
+    if filtered is not None:
+        cmd += ["-map", "3:0" if chapter_file is not None else "2:0"]
 
     if chapter_file is not None:
         cmd += ["-map_chapters", "2"]
@@ -684,11 +745,17 @@ for video, subtitle, ep, out_name, shifts in jobs:
         "-c:s", "ass",
         "-disposition:s:0", "default",
         "-metadata:s:s:0", "language=eng",
-        "-metadata:s:s:0", f"title=Subtitled by {MUX_TAG}",
+        "-metadata:s:s:0", f"title={subtitle_title}",
         "-metadata", f"muxed_by={MUX_TAG}",
         "-metadata", f"comment={credit}",
         "-metadata", f"title={credit}",
     ]
+    if filtered is not None:
+        cmd += [
+            "-disposition:s:1", "0",
+            "-metadata:s:s:1", "language=eng",
+            "-metadata:s:s:1", f"title=Subtitles by {MUX_TAG} (without TN)",
+        ]
 
     for idx, font in enumerate(fonts):
         mime = "application/vnd.ms-opentype" if font.suffix.lower() == ".otf" else "application/x-truetype-font"
@@ -703,7 +770,7 @@ for video, subtitle, ep, out_name, shifts in jobs:
     print(f"[EP{ep:02d}] {video.name} + {subtitle.name} -> {out_name}")
 
     try:
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        subprocess.run(cmd, input=filtered, check=True, capture_output=True)
 
         if final_output.exists() and final_output.resolve() != video.resolve():
             safe_unlink(final_output)
@@ -722,7 +789,7 @@ for video, subtitle, ep, out_name, shifts in jobs:
         print(f"[EP{ep:02d}] Failed")
         if e.stderr:
             print("  ffmpeg error:")
-            for line in e.stderr.strip().splitlines()[-15:]:
+            for line in e.stderr.decode("utf-8", errors="replace").strip().splitlines()[-15:]:
                 print(f"    {line}")
         if temp_output.exists():
             temp_output.unlink()
